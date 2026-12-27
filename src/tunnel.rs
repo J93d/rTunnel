@@ -132,11 +132,9 @@ pub async fn start_tunnel(
         key_error: key_error.clone(),
     };
 
-    let russh_config = russh::client::Config {
-        keepalive_interval: Some(Duration::from_secs(15)),
-        keepalive_max: 3,
-        ..Default::default()
-    };
+    let mut russh_config = russh::client::Config::default();
+    russh_config.keepalive_interval = Some(Duration::from_secs(15));
+    russh_config.keepalive_max = 3;
     let russh_config = Arc::new(russh_config);
 
     let connect_future = russh::client::connect(

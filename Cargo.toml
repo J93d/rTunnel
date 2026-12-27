@@ -1,6 +1,6 @@
 [package]
 name = "rTunnel"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 
 [dependencies]
@@ -9,9 +9,9 @@ base64 = "0.22.1"
 dirs = "6"
 keyring = "4.1.6"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = "1.0.157"
 slint = "1.17.1"
-russh = { version = "0.63.3", default-features = false, features = ["ring", "flate2", "rsa"] }
+russh = { version = "0.67.1", default-features = false, features = ["ring", "flate2", "rsa"] }
 tokio = { version = "1.40", features = ["rt-multi-thread", "net", "io-util", "time", "macros"] }
 sha2 = "0.10.8"
 uuid = { version = "1.25.0", features = ["v4"] }
