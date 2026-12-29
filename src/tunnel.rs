@@ -2,6 +2,7 @@ use crate::config::TunnelConfig;
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyBase64, PublicKeyOrCertificate};
 use russh::*;
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::io::BufRead;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,6 +11,115 @@ use std::time::Instant;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
+
+const MAX_LOG_ENTRIES: usize = 200;
+const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    fn as_str(self) -> &'static str {
+        match self {
+            LogLevel::Info => "INFO ",
+            LogLevel::Warn => "WARN ",
+            LogLevel::Error => "ERROR",
+        }
+    }
+}
+
+struct LoggerInner {
+    start_time: Instant,
+    entries: VecDeque<String>,
+}
+
+pub struct TunnelLogger {
+    inner: std::sync::Mutex<LoggerInner>,
+    version: AtomicU64,
+}
+
+impl Default for TunnelLogger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TunnelLogger {
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(LoggerInner {
+                start_time: Instant::now(),
+                entries: VecDeque::with_capacity(64),
+            }),
+            version: AtomicU64::new(0),
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.start_time = Instant::now();
+        inner.entries.clear();
+        self.version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn log(&self, level: LogLevel, msg: impl AsRef<str>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let elapsed = inner.start_time.elapsed();
+        let total_secs = elapsed.as_secs();
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        let tenths = elapsed.subsec_millis() / 100;
+        let line = format!(
+            "[+{:02}:{:02}.{}] {} {}",
+            mins,
+            secs,
+            tenths,
+            level.as_str(),
+            msg.as_ref()
+        );
+        if inner.entries.len() >= MAX_LOG_ENTRIES {
+            inner.entries.pop_front();
+        }
+        inner.entries.push_back(line);
+        self.version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn info(&self, msg: impl AsRef<str>) {
+        self.log(LogLevel::Info, msg);
+    }
+
+    pub fn warn(&self, msg: impl AsRef<str>) {
+        self.log(LogLevel::Warn, msg);
+    }
+
+    pub fn error(&self, msg: impl AsRef<str>) {
+        self.log(LogLevel::Error, msg);
+    }
+
+    pub fn snapshot(&self) -> String {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.entries.is_empty() {
+            String::new()
+        } else {
+            inner
+                .entries
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Relaxed)
+    }
+}
 
 #[derive(Debug)]
 pub enum TunnelError {
@@ -53,6 +163,7 @@ struct ClientHandler {
     port: u16,
     known_hosts_path: std::path::PathBuf,
     key_error: Arc<Mutex<Option<TunnelError>>>,
+    logger: Arc<TunnelLogger>,
 }
 
 impl client::Handler for ClientHandler {
@@ -82,6 +193,7 @@ impl client::Handler for ClientHandler {
         }
 
         if found {
+            self.logger.info("Server host key verified against known_hosts");
             return Ok(true);
         }
 
@@ -104,6 +216,11 @@ impl client::Handler for ClientHandler {
         };
         let base64_line = format!("{} {} {}", port_str, key_type_str, b64_key);
 
+        self.logger.warn(format!(
+            "Unknown server host key ({}, SHA256: {})",
+            key_type_str, fingerprint
+        ));
+
         let mut lock = self.key_error.lock().await;
         *lock = Some(TunnelError::UnknownHostKey(fingerprint, base64_line));
 
@@ -111,12 +228,14 @@ impl client::Handler for ClientHandler {
     }
 }
 
-pub async fn start_tunnel(
+pub async fn start_tunnel<F: FnOnce() + Send>(
     config: TunnelConfig,
     proxy_pass: Zeroizing<String>,
     is_running: Arc<AtomicBool>,
     telemetry: Arc<TunnelTelemetry>,
+    logger: Arc<TunnelLogger>,
     connection_timeout: u64,
+    on_auth_success: F,
 ) -> Result<(), TunnelError> {
     let known_hosts_path = dirs::home_dir()
         .ok_or_else(|| "Cannot determine home directory".to_string())?
@@ -130,12 +249,18 @@ pub async fn start_tunnel(
         port: config.proxy_port,
         known_hosts_path,
         key_error: key_error.clone(),
+        logger: logger.clone(),
     };
 
     let mut russh_config = russh::client::Config::default();
     russh_config.keepalive_interval = Some(Duration::from_secs(15));
     russh_config.keepalive_max = 3;
     let russh_config = Arc::new(russh_config);
+
+    logger.info(format!(
+        "Connecting to {}:{} (timeout: {}s)...",
+        config.proxy_host, config.proxy_port, connection_timeout
+    ));
 
     let connect_future = russh::client::connect(
         russh_config,
@@ -145,7 +270,10 @@ pub async fn start_tunnel(
     let connect_result =
         tokio::time::timeout(Duration::from_secs(connection_timeout), connect_future)
             .await
-            .map_err(|_| TunnelError::Message("Connection timeout".to_string()))?;
+            .map_err(|_| {
+                logger.error("Connection timed out");
+                TunnelError::Message("Connection timeout".to_string())
+            })?;
 
     // Check if key error was set during connect — must happen before
     // propagating the connect error, because returning Ok(false) from
@@ -156,33 +284,63 @@ pub async fn start_tunnel(
         return Err(err);
     }
 
-    let mut session = connect_result?;
+    let mut session = match connect_result {
+        Ok(s) => s,
+        Err(e) => {
+            logger.error(format!("SSH handshake/connect failed: {}", e));
+            return Err(e.into());
+        }
+    };
 
     // Auth
     let auth_res = if !config.rsa_key_path.is_empty() {
+        logger.info(format!(
+            "Authenticating as '{}' using private key...",
+            config.proxy_username
+        ));
         let key_path = std::path::Path::new(&config.rsa_key_path);
         let passphrase = if proxy_pass.is_empty() {
             None
         } else {
             Some(proxy_pass.as_str())
         };
-        let key = russh::keys::load_secret_key(key_path, passphrase)?;
+        let key = russh::keys::load_secret_key(key_path, passphrase).map_err(|e| {
+            logger.error(format!("Failed to load private key: {}", e));
+            TunnelError::from(e)
+        })?;
         let hash_alg = session.best_supported_rsa_hash().await?.flatten();
         let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
         session
             .authenticate_publickey(config.proxy_username.clone(), key_with_alg)
             .await?
     } else {
+        logger.info(format!(
+            "Authenticating as '{}' using password...",
+            config.proxy_username
+        ));
         session
             .authenticate_password(config.proxy_username.clone(), proxy_pass.as_str())
             .await?
     };
 
     if !auth_res.success() {
+        logger.error("Authentication failed");
         return Err(TunnelError::AuthenticationFailed);
     }
 
-    let listener = TcpListener::bind(format!("127.0.0.1:{}", config.local_port)).await?;
+    logger.info("Authentication succeeded");
+    on_auth_success();
+
+    let bind_addr = format!("127.0.0.1:{}", config.local_port);
+    let listener = TcpListener::bind(&bind_addr).await.map_err(|e| {
+        logger.error(format!("Failed to bind {}: {}", bind_addr, e));
+        TunnelError::from(e)
+    })?;
+    logger.info(format!(
+        "Tunnel active: {} -> {}:{}",
+        bind_addr, config.target_host, config.target_port
+    ));
+
     let session = Arc::new(tokio::sync::Mutex::new(session));
 
     let mut health_interval = tokio::time::interval(Duration::from_secs(30));
@@ -194,25 +352,35 @@ pub async fn start_tunnel(
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(100)) => {
                 if !is_running.load(Ordering::Relaxed) {
+                    logger.info("Stop requested, closing session...");
                     break;
                 }
                 // Immediate reconnect when a real request discovers a dead session
                 if session_dead.load(Ordering::Relaxed) {
+                    logger.error("Connection lost (forwarding channel failed)");
                     return Err(TunnelError::Message("Connection lost".to_string()));
                 }
             },
             _ = health_interval.tick() => {
-                let sess = session.lock().await;
-                let check = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    sess.channel_open_session(),
-                )
+                let check = tokio::time::timeout(HEALTH_CHECK_TIMEOUT, async {
+                    let sess = session.lock().await;
+                    sess.channel_open_session().await
+                })
                 .await;
                 match check {
                     Ok(Ok(channel)) => {
-                        let _ = channel.close().await;
+                        let _ = tokio::time::timeout(
+                            DISCONNECT_TIMEOUT,
+                            channel.close(),
+                        )
+                        .await;
                     }
-                    _ => {
+                    Ok(Err(e)) => {
+                        logger.error(format!("Health check failed: {}", e));
+                        return Err(TunnelError::Message("Connection lost".to_string()));
+                    }
+                    Err(_) => {
+                        logger.error("Health check timed out");
                         return Err(TunnelError::Message("Connection lost".to_string()));
                     }
                 }
@@ -224,14 +392,22 @@ pub async fn start_tunnel(
                     let target_port = config.target_port;
                     let telemetry_clone = telemetry.clone();
                     let session_dead_clone = session_dead.clone();
+                    let logger_clone = logger.clone();
 
                     tokio::spawn(async move {
-                        let channel_res = {
+                        let channel_res = tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, async {
                             let sess = session_handle.lock().await;
-                            sess.channel_open_direct_tcpip(target_host, target_port as u32, "localhost", 0).await
-                        };
+                            sess.channel_open_direct_tcpip(
+                                target_host,
+                                target_port as u32,
+                                "localhost",
+                                0,
+                            )
+                            .await
+                        })
+                        .await;
                         match channel_res {
-                            Ok(channel) => {
+                            Ok(Ok(channel)) => {
                                 let stream = channel.into_stream();
 
                                 let (mut user_rx, mut user_tx) = tokio::io::split(user_tcp);
@@ -271,7 +447,13 @@ pub async fn start_tunnel(
 
                                 let _ = tokio::join!(t1, t2);
                             }
+                            Ok(Err(e)) => {
+                                logger_clone.warn(format!("Failed to open target channel: {}", e));
+                                // Signal the main loop to reconnect immediately
+                                session_dead_clone.store(true, Ordering::Relaxed);
+                            }
                             Err(_) => {
+                                logger_clone.warn("Timed out opening target channel");
                                 // Signal the main loop to reconnect immediately
                                 session_dead_clone.store(true, Ordering::Relaxed);
                             }
@@ -282,14 +464,19 @@ pub async fn start_tunnel(
         }
     }
 
-    let sess = session.lock().await;
-    let _ = sess
-        .disconnect(
-            russh::Disconnect::ByApplication,
-            "rTunnel session closed",
-            "en-US",
-        )
-        .await;
+    // Bound shutdown lock + disconnect so half-open sockets after sleep never hang exit
+    let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, async {
+        let sess = session.lock().await;
+        let _ = sess
+            .disconnect(
+                russh::Disconnect::ByApplication,
+                "rTunnel session closed",
+                "en-US",
+            )
+            .await;
+    })
+    .await;
 
+    logger.info("Session closed");
     Ok(())
 }

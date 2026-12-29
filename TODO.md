@@ -2,12 +2,12 @@
 
 The following items were mocked up in the UI redesign but remain non-functional and need backend wiring in future sprints:
 
-- [ ] **Search & Filter Bar**: The text input for search does not actively filter the `tunnels` list.
+- [x] **Search & Filter Bar**: The text input for search does not actively filter the `tunnels` list.
 - [ ] **Context Menu Options (⋮)**: The more options menu on each tunnel card.
   - **Planned**: Add RSA key management/configuration.
   - **Planned**: Options to view advanced logs or export config.
   - **Potential Options to Consider**:
-    - View Advanced Logs (View real-time connection logs, debug info, and errors)
+    - [x] View Advanced Logs (View real-time connection logs, debug info, and errors — last attempt, in memory)
     - Export Configuration (Export to a JSON file)
     - Advanced SSH Options (Keep-Alive intervals, compression, timeouts)
     - Custom SSH Arguments (Add raw SSH arguments)
